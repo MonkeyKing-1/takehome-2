@@ -8,4 +8,5 @@ dependencies = [
     "datasets>=4.1.1",
     "openai>=1.108.0",
     "python-dotenv>=1.1.1",
+    "openai-agents>=0.1.0",
 ]
