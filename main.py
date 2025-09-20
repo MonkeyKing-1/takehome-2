@@ -2,22 +2,29 @@ import asyncio
 from openai import AsyncOpenAI
 from datasets import load_dataset
 from dotenv import load_dotenv
-try:
-    from agents import Agent, Runner, function_tool
-    from pydantic import BaseModel
-    from typing import List
-    AGENTS_AVAILABLE = True
-except ImportError:
-    AGENTS_AVAILABLE = False
-    print("Warning: OpenAI agents library not available. Agent functionality disabled.")
+# try:
+from agents import Agent, Runner, function_tool
+from agents import RunContextWrapper
+from pydantic import BaseModel
+from typing import List
+from dataclasses import dataclass
+AGENTS_AVAILABLE = True
+# except ImportError:
+#     AGENTS_AVAILABLE = False
+#     print("Warning: OpenAI agents library not available. Agent functionality disabled.")
 
 load_dotenv()
 # Init async client (make sure OPENAI_API_KEY is set in env)
 client = AsyncOpenAI()
 
-# Load your dataset
+    # Load your dataset
 dataset = load_dataset("THUDM/LongBench-v2", split="train")
-semaphore = asyncio.Semaphore(10)
+
+# Shuffle the dataset for better sampling
+import random
+random.seed(42)  # For reproducible results
+dataset = dataset.shuffle(seed=42)
+semaphore = asyncio.Semaphore(30)
 async def query_gpt_limited(example):
     async with semaphore:
         return await query_gpt(example)
@@ -28,7 +35,7 @@ async def query_gpt_chunked_limited(example, chunk_size=800000):
 
 async def query_gpt_chunked(example, chunk_size=800000):
     """
-    Send one dataset example to GPT-4o using chunked reading with summarization.
+    Send one dataset example to GPT-4.1 using chunked reading with summarization.
     Split context into paragraphs, process in chunks of ~800k characters,
     summarize each chunk except the last, and pass summaries forward.
     """
@@ -183,42 +190,307 @@ Answer with only one letter: A, B, C, or D.
 
 # Agent-based implementation (only if agents library is available)
 if AGENTS_AVAILABLE:
-    class KeywordSearchInput(BaseModel):
-        text: str
-        keywords: List[str]
+    @dataclass
+    class AgentContext:
+        """Context for the search agent containing the document text."""
+        document_text: str
+
+    class PatternSearchInput(BaseModel):
+        search_patterns: List[str]
+        max_results: int = 500
         case_sensitive: bool = False
+        surround: int = 1000
+
+    class ContextExpansionInput(BaseModel):
+        char_indices: List[int]
+        context_size: int = 10000
 
     @function_tool
-    def find_paragraphs_with_keywords(input: KeywordSearchInput) -> str:
+    def search_patterns(run_context: RunContextWrapper[AgentContext], input: PatternSearchInput) -> str:
         """
-        Finds all paragraphs that contain any of the specified keywords.
+        Searches for patterns in the full document and returns occurrences with character indices.
+        Uses fuzzy matching and word boundaries for better results.
         
         Args:
-            text: The full text to search through
-            keywords: List of keywords to search for
+            search_patterns: List of patterns to search for
+            max_results: Maximum number of results to return (default: 500)
             case_sensitive: Whether the search should be case sensitive
+            surround: Number of characters to include around matches and minimum distance between results (default: 1000)
             
         Returns:
-            A formatted string containing all paragraphs that match the keywords
+            A formatted string with pattern occurrences and their character indices
         """
-        paragraphs = [p.strip() for p in input.text.split('\n') if p.strip()]
-        matching_paragraphs = []
+        import re
         
-        search_text = input.text if input.case_sensitive else input.text.lower()
-        search_keywords = input.keywords if input.case_sensitive else [kw.lower() for kw in input.keywords]
+        # Access the full document from the agent context
+        full_text = run_context.context.document_text
+        if not full_text:
+            return "Error: No document text available in context"
         
-        for i, paragraph in enumerate(paragraphs):
-            paragraph_to_search = paragraph if input.case_sensitive else paragraph.lower()
+        results = []
+        used_indices = []  # Track used character indices to avoid duplicates
+        
+        for pattern in input.search_patterns:
+            # Create regex pattern with word boundaries for better matching
+            if input.case_sensitive:
+                regex_pattern = r'\b' + re.escape(pattern) + r'\b'
+            else:
+                regex_pattern = r'\b' + re.escape(pattern) + r'\b'
+                flags = re.IGNORECASE
+                regex_pattern = re.compile(regex_pattern, flags)
             
-            # Check if any keyword is found in this paragraph
-            if any(keyword in paragraph_to_search for keyword in search_keywords):
-                matching_paragraphs.append(f"Paragraph {i+1}: {paragraph}")
-        
-        if matching_paragraphs:
-            return f"Found {len(matching_paragraphs)} paragraphs containing keywords:\n\n" + "\n\n".join(matching_paragraphs)
+            # Find all matches
+            matches = list(regex_pattern.finditer(full_text))
+            
+            for match in matches:
+                char_index = match.start()
+                
+                # Check if this index is too close to any previously used index
+                too_close = False
+                for used_idx in used_indices:
+                    if abs(char_index - used_idx) < input.surround:
+                        too_close = True
+                        break
+                
+                if too_close:
+                    continue  # Skip this match if too close to a previous one
+                
+                # Add this index to used_indices
+                used_indices.append(char_index)
+                
+                # Get surrounding context (configurable characters before and after for better context)
+                context_start = max(0, char_index - input.surround)
+                context_end = min(len(full_text), char_index + len(pattern) + input.surround)
+                context_text = full_text[context_start:context_end]
+                
+                results.append(f"Character {char_index}: '{pattern}' found\nContext: {context_text}")
+                
+                if len(results) >= input.max_results:
+                    break
+            
+            if len(results) >= input.max_results:
+                break
+        if results:
+            return f"Found {len(results)} pattern occurrences:\n\n" + "\n\n".join(results)
         else:
-            return f"No paragraphs found containing any of the keywords: {', '.join(input.keywords)}"
+            return f"No occurrences found for patterns: {', '.join(input.search_patterns)}"
 
+    @function_tool
+    def expand_context(run_context: RunContextWrapper[AgentContext], input: ContextExpansionInput) -> str:
+        """
+        Expands context around multiple character indices.
+        
+        Args:
+            char_indices: List of character indices to expand around
+            context_size: Number of characters to include in each direction (default: 50,000)
+            
+        Returns:
+            The expanded context text around all specified character indices
+        """
+        # Access the full document from the agent context
+        full_text = run_context.context.document_text
+        if not full_text:
+            return "Error: No document text available in context"
+        
+        if not input.char_indices:
+            return "Error: No character indices provided"
+        
+        # Validate all indices
+        invalid_indices = [idx for idx in input.char_indices if idx < 0 or idx >= len(full_text)]
+        if invalid_indices:
+            return f"Error: Invalid character indices {invalid_indices}. Valid range: 0-{len(full_text)-1}"
+        
+        # Sort indices to process them in order
+        sorted_indices = sorted(input.char_indices)
+        
+        # Collect all context regions
+        context_regions = []
+        for i, char_index in enumerate(sorted_indices):
+            # Expand context around this character position
+            start_pos = max(0, char_index - input.context_size)
+            end_pos = min(len(full_text), char_index + input.context_size)
+            
+            context_text = full_text[start_pos:end_pos]
+            context_regions.append(f"Context {i+1} around character index {char_index}:\n{context_text}")
+        
+        # Join all contexts with separators
+        return "\n\n" + "="*80 + "\n\n".join(context_regions)
+
+    @function_tool
+    def get_document_stats(run_context: RunContextWrapper[AgentContext]) -> str:
+        """
+        Provides basic statistics about the document to help understand its structure and content.
+        
+        Returns:
+            A formatted string with document statistics
+        """
+        # Access the full document from the agent context
+        full_text = run_context.context.document_text
+        if not full_text:
+            return "Error: No document text available in context"
+        
+        # Basic statistics
+        char_count = len(full_text)
+        word_count = len(full_text.split())
+        line_count = len(full_text.split('\n'))
+        paragraph_count = len([p for p in full_text.split('\n\n') if p.strip()])
+        
+        # Find common words (simple analysis)
+        words = full_text.lower().split()
+        word_freq = {}
+        for word in words:
+            # Clean word (remove punctuation)
+            clean_word = ''.join(c for c in word if c.isalnum())
+            if len(clean_word) > 3:  # Only consider words longer than 3 characters
+                word_freq[clean_word] = word_freq.get(clean_word, 0) + 1
+        
+        # Get top 10 most frequent words
+        
+        # Find section headers (lines that are short and might be headers)
+        lines = full_text.split('\n')
+        potential_headers = [line.strip() for line in lines if len(line.strip()) < 100 and line.strip() and not line.strip().endswith('.')]
+        
+        stats = f"""Document Statistics:
+- Total characters: {char_count:,}
+- Total words: {word_count:,}
+- Total lines: {line_count:,}
+- Total paragraphs: {paragraph_count:,}
+
+Potential section headers:
+{chr(10).join([f"- {header}" for header in potential_headers[:10]])}
+
+This information can help you understand the document structure."""
+        
+        return stats
+
+    async def query_gpt_agent_search(example):
+        """
+        Advanced agent-based implementation using multi-stage search and analysis.
+        This agent uses a sophisticated strategy to find and analyze relevant information.
+        """
+        # Create the agent context with the document text
+        context = AgentContext(document_text=example['context'])
+        
+        # Create the advanced search agent
+        agent = Agent(
+            name="AdvancedSearchAgent",
+            instructions="""
+            You are an advanced reading agent designed to answer multiple choice questions with high accuracy.
+            
+            MULTI-STAGE STRATEGY:
+            
+            SKIP STAGE 1;
+            
+            STAGE 2 - PRECISE PATTERN MATCHING:
+            - Use search_patterns for exact terms (around 10, let's say) from the question AND answer choices
+            - IMPORTANT: Extract key terms from ALL answer choices, not just the question
+            - Look for specific facts, numbers, names, and technical terms
+            - Use word boundaries for precise matching
+            - Search for terms that distinguish between different answer options
+            
+            STAGE 3 - CONTEXT EXPANSION:
+            - Identify the most promising character indices from your searches (around 20, let's say)
+            - Use expand_context with multiple indices to get comprehensive context
+            - Focus on passages that seem most relevant to answering the question
+            
+            STAGE 4 - REPEAT STAGE 2 and 3 
+            - repeat stages 2 and 3 up to four more times to accumulate more information. Try to choose key words you discover from previous stages to search for. 
+            
+            STAGE 5 - ANALYSIS AND REASONING:
+            - Synthesize information from all sources
+            - Look for direct evidence supporting or contradicting each answer choice
+            - Consider the logical relationships between facts
+            - Eliminate clearly wrong answers first
+            
+            EFFICIENCY GUIDELINES:
+            - Start with get_document_stats to understand the document structure
+            - Use search_patterns for specific facts and details
+            - Repeat search and context expansion up to 5 times total (initial + up to 4 iterations)
+            - Use expand_context with multiple promising indices each time
+            - Look for new keywords from previous searches to guide subsequent searches
+            - Be decisive once you have sufficient evidence
+            
+            QUALITY FOCUS:
+            - Prioritize accuracy over speed
+            - Look for definitive evidence rather than assumptions
+            - Consider the context and implications of each fact
+            - Cross-reference information from different parts of the document
+            
+            Provide your final answer as a single letter: A, B, C, or D.
+            """,
+            tools=[search_patterns, expand_context],
+            model="gpt-4.1",
+        )
+        
+        # Create the main prompt
+        choices_text = f"""
+A. {example['choice_A']}
+B. {example['choice_B']}
+C. {example['choice_C']}
+D. {example['choice_D']}
+        """
+        
+        main_prompt = f"""
+Answer this multiple choice question using a systematic approach with the available search tools:
+
+Question: {example['question']}
+
+Answer Choices:
+{choices_text}
+
+ANALYSIS FRAMEWORK:
+1. IGNORE THIS STAGE
+2. PRECISE MATCHING: Use search_patterns to find specific terms, facts, and details. 
+3. CONTEXT SYNTHESIS: Use expand_context to get comprehensive context around promising locations
+4. ITERATIVE SEARCH: Repeat stages 2 and 3 up to four more times, using new keywords discovered from previous stages
+5. EVIDENCE EVALUATION: Analyze which answer choice is best supported by the evidence
+
+SEARCH STRATEGY:
+- Use search_patterns for specific terms from BOTH question AND answer choices
+- IMPORTANT: Extract keywords from all answer choices to find distinguishing evidence
+- Use expand_context with multiple character indices for comprehensive analysis
+- Repeat the search and context expansion process up to four more times with new keywords discovered
+- Focus on finding definitive evidence rather than making assumptions
+
+QUALITY STANDARDS:
+- Look for direct evidence supporting or contradicting each answer choice
+- Consider the logical relationships between facts
+- Cross-reference information from different parts of the document
+- Eliminate clearly wrong answers before making your final choice
+
+Provide your final answer as a single letter: A, B, C, or D. In particular, make sure the last character of your response is A, B, C, or D.
+        """
+        
+        try:
+            response = await Runner.run(agent, main_prompt, context=context, max_turns = 30)
+            
+            # Extract the answer more robustly
+            if response.final_output:
+                output_text = response.final_output.strip()
+                # print(f"Raw output: {output_text}")
+                
+                # Look for A, B, C, or D in the output
+                # Find the last character that is A, B, C, or D
+                gpt_answer = None
+                for char in reversed(output_text):
+                    if char in ['A', 'B', 'C', 'D']:
+                        gpt_answer = char
+                        break
+            else:
+                gpt_answer = None
+            print(f"Extracted answer: {gpt_answer}")
+            correct = gpt_answer == example["answer"] if gpt_answer else False
+        except Exception as e:
+            gpt_answer = None
+            correct = False
+            print(f"Search agent error for ID={example['_id']}: {e}")
+        
+        return {
+            "_id": example["_id"],
+            "groundtruth": example["answer"],
+            "prediction": gpt_answer,
+            "correct": correct,
+        }
 
     async def query_gpt_agent(example, chunk_size=800000, max_summary_length=2000):
         """
@@ -240,13 +512,8 @@ if AGENTS_AVAILABLE:
             3. Accumulate summaries and pass them to the next chunk
             4. For the final chunk, answer the multiple choice question using all accumulated information
             
-            You have access to a keyword search tool that can help you find relevant paragraphs quickly.
-            Use the find_paragraphs_with_keywords tool to search for paragraphs containing specific keywords
-            related to the question or answer choices. This can help you focus on the most relevant content.
-            
             Always focus on information that could help answer the given question.
             """,
-            tools=[find_paragraphs_with_keywords],
             model="gpt-4.1"
         )
         
@@ -304,7 +571,6 @@ Question:
 Choices:
 {choices_text}
 
-You can use the find_paragraphs_with_keywords tool to search for specific terms related to the question or answer choices within the final context if needed.
 
 Answer with only one letter: A, B, C, or D.
                     """
@@ -334,7 +600,6 @@ Previous Summary:
 Current Chunk:
 {chunk}
 
-You can use the find_paragraphs_with_keywords tool to search for specific terms related to the question or answer choices within this chunk. This can help you quickly identify the most relevant paragraphs.
 
 Provide a concise summary of key information that could help determine which answer choice is correct. Focus on facts, details, and evidence that relate to the specific answer options provided.
                     """
@@ -368,20 +633,32 @@ Provide a concise summary of key information that could help determine which ans
             "correct": correct,
         }
 
+    async def query_gpt_agent_search_limited(example):
+        async with semaphore:
+            return await query_gpt_agent_search(example)
+
     async def query_gpt_agent_limited(example, chunk_size=800000, max_summary_length=2000):
         async with semaphore:
             return await query_gpt_agent(example, chunk_size, max_summary_length)
 else:
     # Fallback functions when agents library is not available
+    async def query_gpt_agent_search(example):
+        print("Agent functionality not available. Falling back to chunked approach.")
+        return await query_gpt_chunked(example, 800000)
+    
     async def query_gpt_agent(example, chunk_size=800000):
         print("Agent functionality not available. Falling back to chunked approach.")
         return await query_gpt_chunked(example, chunk_size)
+    
+    async def query_gpt_agent_search_limited(example):
+        async with semaphore:
+            return await query_gpt_agent_search(example)
     
     async def query_gpt_agent_limited(example, chunk_size=800000, max_summary_length=2000):
         async with semaphore:
             return await query_gpt_agent(example, chunk_size, max_summary_length)
 
-async def main(use_chunked=False, chunk_size=800000, use_agent=False, max_summary_length=2000):
+async def main(use_chunked=False, chunk_size=800000, use_agent=False, use_search_agent=False, max_summary_length=2000):
     """
     Main function to run the evaluation.
     
@@ -389,6 +666,7 @@ async def main(use_chunked=False, chunk_size=800000, use_agent=False, max_summar
         use_chunked: If True, use the chunked reading approach with summarization
         chunk_size: Character limit for each chunk (default: 800,000)
         use_agent: If True, use the agent-based approach instead of direct API calls
+        use_search_agent: If True, use the search-focused agent with keyword tools
         max_summary_length: Maximum length for accumulated summary (default: 2,000)
     """
     if use_agent and not AGENTS_AVAILABLE:
@@ -399,7 +677,10 @@ async def main(use_chunked=False, chunk_size=800000, use_agent=False, max_summar
     total_examples = len(dataset)
     print(f"Starting evaluation with {total_examples} examples...")
     
-    if use_agent:
+    if use_search_agent:
+        print("Using search-focused agent with keyword search and context expansion")
+        tasks = [query_gpt_agent_search_limited(ex) for ex in dataset]
+    elif use_agent:
         print(f"Using agent-based chunked approach with chunk size: {chunk_size:,} characters")
         print(f"Maximum summary length: {max_summary_length:,} characters")
         tasks = [query_gpt_agent_limited(ex, chunk_size, max_summary_length) for ex in dataset]
@@ -449,4 +730,7 @@ if __name__ == "__main__":
     # asyncio.run(main(use_chunked=True, chunk_size=800000))
     
     # Run with agent-based approach
-    asyncio.run(main(use_agent=True, chunk_size=800000, max_summary_length=200000))
+    # asyncio.run(main(use_agent=True, chunk_size=800000, max_summary_length=200000))
+    
+    # Run with search-focused agent
+    asyncio.run(main(use_search_agent=True))
